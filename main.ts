@@ -7,11 +7,20 @@
 //
 // Speed design (written from scratch for this bounty):
 //  - Read the whole input at once (no per-line or per-chunk state to carry).
-//  - Find the raw 8 bytes `"amount"` with Buffer.indexOf (memmem), then only
-//    validate that one candidate: the opening quote must not be escaped
-//    (odd run of backslashes before it) and the next non-space byte must be
-//    ':' (so a string value "amount", or a key that merely contains the text
-//    `"amount"` inside escapes, is never counted).
+//  - View the bytes as a latin1 string and split it once on the raw 8 bytes
+//    `"amount"` with String.split. That is a single native scan: the old
+//    version called Buffer.indexOf once per candidate (~23k native calls on
+//    the 2.1 MB example, ~250 ns of call overhead each), while split finds
+//    every candidate in one pass and hands each boundary to cheap JS.
+//    latin1 maps bytes 1:1, and every byte this scanner inspects (the
+//    pattern, backslash, colon, space, '-', digits) is ASCII; a UTF-8
+//    continuation byte is >= 0x80 and can never equal one of them, so
+//    scanning in latin1 space is exactly equivalent to scanning bytes.
+//  - Each split boundary is one candidate: validate it in place — the
+//    opening quote must not be escaped (odd run of backslashes before it)
+//    and the next non-space byte must be ':' (so a string value "amount",
+//    or a key that merely contains the text `"amount"` inside escapes, is
+//    never counted).
 //  - Parse the value's digits by hand into a double (every counted amount is
 //    within +/- (2^53 - 1), so it is exact), reject fractions/exponents, and
 //    accumulate exactly in a hi/lo split (lo = low 32 bits, hi = the rest as
@@ -23,8 +32,6 @@ import { join } from 'node:path';
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const PAT = Buffer.from('"amount"'); // 0x22 'a' 'm' 'o' 'u' 'n' 't' 0x22
-const Q = 34; // "
 const BS = 92; // backslash
 const COLON = 58; // :
 const SPACE = 32; // space
@@ -48,42 +55,57 @@ for (const inName of targets) {
   let sumHi = 0; // the rest, in units of 2^32, an exact integer double
   let count = 0;
 
-  let pos = 0;
-  for (;;) {
-    const i = buf.indexOf(PAT, pos);
-    if (i === -1) break;
-    pos = i + 1;
+  // One native split on `"amount"`: boundary k (between parts[k] and
+  // parts[k + 1]) is the k-th occurrence of the key text.
+  const parts = buf.toString('latin1').split('"amount"');
+  for (let k = 0; k < parts.length - 1; k++) {
+    const prev = parts[k];
+    const next = parts[k + 1];
 
     // The opening quote is escaped (an odd run of backslashes before it),
     // so this `"amount"` sits inside a string, not as a key: skip it.
     let b = 0;
-    for (let k = i - 1; k >= 0 && buf[k] === BS; k--) b++;
+    for (let e = prev.length - 1; e >= 0 && prev.charCodeAt(e) === BS; e--) b++;
     if (b % 2 === 1) continue;
 
     // A key is followed by ':', after spaces. Anything else (a string value
     // "amount", or a stray occurrence) is not the field.
-    let j = i + 8;
-    while (buf[j] === SPACE) j++;
-    if (buf[j] !== COLON) continue;
+    let j = 0;
+    let c = next.charCodeAt(0);
+    while (c === SPACE) {
+      j++;
+      c = next.charCodeAt(j);
+    }
+    if (c !== COLON) continue;
     j++;
-    while (buf[j] === SPACE) j++;
+    c = next.charCodeAt(j);
+    while (c === SPACE) {
+      j++;
+      c = next.charCodeAt(j);
+    }
 
     // The value: only a bare integer (optional '-', digits only) counts.
-    let c = buf[j];
+    // Note: charCodeAt past the end of `next` is NaN (the value itself is
+    // the string "amount", i.e. the next split point), so the digit test
+    // must be NaN-safe: NaN fails `>= ZERO` and is rejected here.
     let neg = false;
     if (c === MINUS) {
       neg = true;
       j++;
-      c = buf[j];
+      c = next.charCodeAt(j);
     }
-    if (c < ZERO || c > NINE) continue; // string, true, false, null
+    if (!(c >= ZERO && c <= NINE)) continue; // string, true, false, null
     let v = 0;
     while (c >= ZERO && c <= NINE) {
       v = v * 10 + (c - ZERO);
       j++;
-      c = buf[j];
+      c = next.charCodeAt(j);
     }
     if (c === DOT || c === E_LO || c === E_HI) continue; // fraction / exponent
+    // Digits ran to the end of this piece (c is NaN): the next byte is the
+    // opening quote of the next `"amount"`, so no valid terminator follows
+    // the number — cannot happen in a valid line, reject it anyway.
+    if (c !== c) continue;
     if (neg) v = -v;
 
     // Exact split: v is an integer within +/- (2^53 - 1), so both halves
@@ -98,7 +120,6 @@ for (const inName of targets) {
     }
     sumHi += hi;
     count++;
-    pos = j; // resume after the number
   }
 
   const total = BigInt(sumHi) * 4294967296n + BigInt(sumLo);
